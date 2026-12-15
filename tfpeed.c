@@ -16,6 +16,11 @@
 #include <libproc.h>
 #include <sys/proc_info.h>
 #include <libgen.h>
+#include <notify.h>
+#include <signal.h>
+#include <unistd.h>
+#include <EndpointSecurity/EndpointSecurity.h>
+#include <bsm/libbsm.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +228,151 @@ static void handle_request(xpc_object_t msg) {
     xpc_connection_send_message(remote, reply);
 }
 
+// ---- self protection (endpoint security) --------------------------------
+// dormant unless TFPEE_PROTECT is set AND someone posts com.tfpee.protect.
+// once armed: deny anyone else open/mmap of our on-disk binary, and deny every
+// signal aimed at us (yes, including SIGKILL, ES gets to veto before delivery).
+// note: stat has no ES auth event, can't be blocked. post com.tfpee.unprotect
+// to tear it back down, otherwise we're unkillable til reboot.
+
+static es_client_t *g_es = NULL;
+static char g_exe[PROC_PIDPATHINFO_MAXSIZE];
+static bool g_kill = false;  // actually SIGKILL on touch, vs just log it
+
+static bool is_our_file(const es_file_t *f) {
+    return strcmp(f->path.data, g_exe) == 0;
+}
+
+// something touched us. kill it if retaliation is armed, otherwise just say so.
+static void kill_initiator(const es_message_t *msg, const char *why) {
+    pid_t p = audit_token_to_pid(msg->process->audit_token);
+    if (p == getpid() || p <= 1) return;  // never us, never launchd/kernel
+    if (g_kill) {
+        os_log(g_log, "SIGKILL pid=%d (touched us via %{public}s)", p, why);
+        kill(p, SIGKILL);
+    } else {
+        os_log(g_log, "pid=%d touched us via %{public}s (kill disarmed, logging only)", p, why);
+    }
+}
+
+static void es_handler(es_client_t *c, const es_message_t *msg) {
+    switch (msg->event_type) {
+    case ES_EVENT_TYPE_AUTH_OPEN: {
+        bool ours = is_our_file(msg->event.open.file);
+        // authorized flags of 0 == deny the open outright, ~0 == allow all
+        es_respond_flags_result(c, msg, ours ? 0 : 0xffffffff, false);
+        if (ours)
+            os_log(g_log, "blocked open from pid=%d", audit_token_to_pid(msg->process->audit_token));
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_MMAP: {
+        bool ours = is_our_file(msg->event.mmap.source);
+        es_respond_auth_result(c, msg, ours ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW, false);
+        if (ours)
+            os_log(g_log, "blocked mmap from pid=%d", audit_token_to_pid(msg->process->audit_token));
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_SIGNAL: {
+        bool us = audit_token_to_pid(msg->event.signal.target->audit_token) == getpid();
+        es_respond_auth_result(c, msg, us ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW, false);
+        if (us)
+            os_log(g_log, "blocked sig=%d from pid=%d", msg->event.signal.sig,
+                   audit_token_to_pid(msg->process->audit_token));
+        break;
+    }
+    // nobody gets OUR task port. the whole daemon is a task_for_pid, don't be
+    // the easy way to turn it on itself. covers control / read / inspect.
+    case ES_EVENT_TYPE_AUTH_GET_TASK: {
+        bool us = audit_token_to_pid(msg->event.get_task.target->audit_token) == getpid();
+        es_respond_auth_result(c, msg, us ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW, false);
+        if (us)
+            os_log(g_log, "blocked task_for_pid from pid=%d", audit_token_to_pid(msg->process->audit_token));
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_GET_TASK_READ: {
+        bool us = audit_token_to_pid(msg->event.get_task_read.target->audit_token) == getpid();
+        es_respond_auth_result(c, msg, us ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW, false);
+        if (us)
+            os_log(g_log, "blocked task_read from pid=%d", audit_token_to_pid(msg->process->audit_token));
+        break;
+    }
+
+    // notify side: anything that reached us about our own binary/task/signals
+    // gets the sender killed. inspect is the one with no auth veto, so this is
+    // the only lever on it; the rest are belt-and-suspenders behind the denies.
+    case ES_EVENT_TYPE_NOTIFY_OPEN:
+        if (is_our_file(msg->event.open.file)) kill_initiator(msg, "open");
+        break;
+    case ES_EVENT_TYPE_NOTIFY_MMAP:
+        if (is_our_file(msg->event.mmap.source)) kill_initiator(msg, "mmap");
+        break;
+    case ES_EVENT_TYPE_NOTIFY_SIGNAL:
+        if (audit_token_to_pid(msg->event.signal.target->audit_token) == getpid())
+            kill_initiator(msg, "signal");
+        break;
+    case ES_EVENT_TYPE_NOTIFY_GET_TASK:
+        if (audit_token_to_pid(msg->event.get_task.target->audit_token) == getpid())
+            kill_initiator(msg, "task_for_pid");
+        break;
+    case ES_EVENT_TYPE_NOTIFY_GET_TASK_READ:
+        if (audit_token_to_pid(msg->event.get_task_read.target->audit_token) == getpid())
+            kill_initiator(msg, "task_read");
+        break;
+    case ES_EVENT_TYPE_NOTIFY_GET_TASK_INSPECT:
+        if (audit_token_to_pid(msg->event.get_task_inspect.target->audit_token) == getpid())
+            kill_initiator(msg, "task_inspect");
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void arm_protection(void) {
+    if (g_es) return;  // already up
+
+    es_new_client_result_t r = es_new_client(&g_es, ^(es_client_t *c, const es_message_t *m) {
+        es_handler(c, m);
+    });
+    if (r != ES_NEW_CLIENT_RESULT_SUCCESS) {
+        os_log_error(g_log, "es_new_client failed: %d (missing entitlement / amfi?)", r);
+        g_es = NULL;
+        return;
+    }
+
+    // mute events we cause ourselves so we don't deny our own access
+    es_mute_path(g_es, g_exe, ES_MUTE_PATH_TYPE_LITERAL);
+
+    es_event_type_t ev[] = {
+        ES_EVENT_TYPE_AUTH_OPEN,
+        ES_EVENT_TYPE_AUTH_MMAP,
+        ES_EVENT_TYPE_AUTH_SIGNAL,
+        ES_EVENT_TYPE_AUTH_GET_TASK,
+        ES_EVENT_TYPE_AUTH_GET_TASK_READ,
+        ES_EVENT_TYPE_NOTIFY_OPEN,
+        ES_EVENT_TYPE_NOTIFY_MMAP,
+        ES_EVENT_TYPE_NOTIFY_SIGNAL,
+        ES_EVENT_TYPE_NOTIFY_GET_TASK,
+        ES_EVENT_TYPE_NOTIFY_GET_TASK_READ,
+        ES_EVENT_TYPE_NOTIFY_GET_TASK_INSPECT,
+    };
+    if (es_subscribe(g_es, ev, sizeof(ev) / sizeof(*ev)) != ES_RETURN_SUCCESS) {
+        os_log_error(g_log, "es_subscribe failed");
+        es_delete_client(g_es);
+        g_es = NULL;
+        return;
+    }
+    os_log(g_log, "protection armed for %{public}s", g_exe);
+}
+
+static void disarm_protection(void) {
+    if (!g_es) return;
+    es_unsubscribe_all(g_es);
+    es_delete_client(g_es);
+    g_es = NULL;
+    os_log(g_log, "protection disarmed");
+}
+
 int main(void) {
     g_log = os_log_create(SERVICE_NAME, "daemon");
     os_log(g_log, "tfpeed starting, service=%{public}s", SERVICE_NAME);
@@ -249,6 +399,28 @@ int main(void) {
         xpc_connection_resume(peer);
     });
     xpc_connection_resume(listener);
+
+    // only wire up protection if asked. no TFPEE_PROTECT -> no ES, ever.
+    if (getenv("TFPEE_PROTECT")) {
+        proc_pidpath(getpid(), g_exe, sizeof(g_exe));
+        int t1, t2;
+        notify_register_dispatch("com.tfpee.protect", &t1,
+                                 dispatch_get_main_queue(), ^(int x) { (void)x; arm_protection(); });
+        notify_register_dispatch("com.tfpee.unprotect", &t2,
+                                 dispatch_get_main_queue(), ^(int x) { (void)x; disarm_protection(); });
+        os_log(g_log, "TFPEE_PROTECT set; post com.tfpee.protect to arm");
+    }
+
+    // retaliation is its own switch. no TFPEE_KILL -> touches are only logged,
+    // never killed. only does anything once protection is armed anyway.
+    if (getenv("TFPEE_KILL")) {
+        int k1, k2;
+        notify_register_dispatch("com.tfpee.kill", &k1, dispatch_get_main_queue(),
+                                 ^(int x) { (void)x; g_kill = true;  os_log(g_log, "kill-on-touch armed"); });
+        notify_register_dispatch("com.tfpee.unkill", &k2, dispatch_get_main_queue(),
+                                 ^(int x) { (void)x; g_kill = false; os_log(g_log, "kill-on-touch disarmed"); });
+        os_log(g_log, "TFPEE_KILL set; post com.tfpee.kill to arm retaliation");
+    }
 
     dispatch_main();
     return 0;

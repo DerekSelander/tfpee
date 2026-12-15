@@ -31,31 +31,71 @@ Builds, drops `tfpeed` in `/usr/local/libexec`, the plist in
 sudo cmake --build build --target unload
 ```
 
-## Direct Call
+### Self-protection (optional, off by default)
 
-```sh
-build/tfpee_client <pid>
-build/tfpee_client name <name> [oldest|newest|all]
-build/tfpee_client path <path> [oldest|newest|all]
-```
+Endpoint Security can make the daemon guard itself: deny any other process
+`open`/`mmap` of its on-disk binary, deny anyone grabbing its task port
+(`task_for_pid` / `task_read_for_pid`, so nobody turns the daemon on itself),
+and deny every signal aimed at it, SIGKILL included (ES vetoes signals before
+delivery, so `kill -9` bounces).
 
-By pid, or by exe name / full path. The daemon does the lookup (it's root, it
-sees every path). Selector picks when a name matches more than one:
+On top of the denies it watches the notify side of the same events, so it also
+sees things the denies can't stop, like `task_inspect` (no auth veto exists for
+it). By default it just logs those touches. Arm the separate kill switch and it
+SIGKILLs whatever process touched it instead (see step 4).
 
-- `oldest` / `newest` by process start time, one task back
-- `all` every match, as a `tasks[]` array
-- left off, defaults to `newest`
+None of this runs unless you opt in on both counts: the binary has to be
+signed with the ES entitlement, and `TFPEE_PROTECT` has to be set. No env var
+means the ES code is never even registered.
 
-```
-build/tfpee_client name Finder
-  pid 812 -> port 0x1a03, pid_for_task 812 (match)
+1. Sign it. Standalone target, not wired into build or install:
 
-build/tfpee_client name mdworker all
-3 task(s):
-  pid 701 -> port 0x1b03, pid_for_task 701 (match)
-  pid 988 -> port 0x1c03, pid_for_task 988 (match)
-  pid 990 -> port 0x1d03, pid_for_task 990 (match)
-```
+   ```sh
+   cmake --build build --target sign
+   ```
+
+   Ad-hoc signs with `com.apple.developer.endpoint-security.client`. Order is
+   build -> sign -> install, so the signed binary is the one that ships.
+
+2. Turn on `TFPEE_PROTECT`. Either bake it into the plist:
+
+   ```sh
+   cmake -S . -B build -DTFPEE_PROTECT=ON
+   ```
+
+   (adds an `EnvironmentVariables` block), or set `TFPEE_PROTECT=1` in the env
+   if you run `tfpeed` by hand.
+
+3. Arm it at runtime. Still dormant until you post the notification:
+
+   ```sh
+   notifyutil -p com.tfpee.protect     # arm
+   notifyutil -p com.tfpee.unprotect   # disarm
+   ```
+
+   Arm it and the daemon is unkillable until you disarm or reboot. The disarm
+   post is the off switch, don't lose it.
+
+4. Kill-on-touch (optional, separate switch). Off by default: touches are only
+   logged. Set `TFPEE_KILL` (env, or `-DTFPEE_KILL=ON` in the plist) to make the
+   toggle available, then arm it:
+
+   ```sh
+   notifyutil -p com.tfpee.kill        # start SIGKILLing anything that touches us
+   notifyutil -p com.tfpee.unkill      # back to log-only
+   ```
+
+   Only does anything while protection (step 3) is armed. A tool that so much as
+   inspects the daemon gets taken out, so don't point your own debugger / sampler
+   at it with this on.
+
+Caveats:
+
+- **stat can't be blocked.** ES has no auth event for it, only notify. open and
+  mmap are the deniable ones.
+- Needs AMFI to honor a self-signed ES entitlement, i.e. `amfi_get_out_of_my_way=1`
+  on top of SIP off. Without it `es_new_client` comes back `NOT_ENTITLED` and
+  arming just logs an error.
 
 ## Talking to the daemon
 
@@ -120,7 +160,7 @@ Or Console.app, filter `subsystem:com.tfpee`.
 The daemon hands a task port to anyone who asks. Root `task_for_pid` + no caller
 check = any local process can grab any other process's task port. Fine on a
 locked-down research box, nowhere else. Caller check goes here:
-[`tfpeed.c:149`](tfpeed.c#L149).
+[`tfpeed.c:154`](tfpeed.c#L154).
 
 ## Protocol
 
